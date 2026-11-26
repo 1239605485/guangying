@@ -2,7 +2,7 @@
   "pkgId": "lzup.lightsandshadows",
   "name": "光影 Lights And Shadows",
   "author": "lzup333/liuxin",
-  "description": "感谢yiyang233大佬提供思路",
+  "description": "感谢yiyang233大佬提供思路\nPC（Windows/Linux）端为无渲染空壳，仅用于多人游戏版本校验，不会产生光影效果。",
   "version": "2.6.5-light",
   "versionCode": 20,
   "detailedInformationURL": "",
@@ -14,11 +14,11 @@
       "arm": false
     },
     "windows": {
-      "x64": false,
-      "x86": false
+      "x64": true,
+      "x86": true
     },
     "linux": {
-      "x64": false,
+      "x64": true,
       "x86": false
     },
     "mac": {
