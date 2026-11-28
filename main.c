@@ -50,7 +50,7 @@ void (*mod_logger_write)(mod_log_level_t level, const char* tag, const char* fmt
 #define LOG_INFO(...)  do { if (mod_logger_write) mod_logger_write(MOD_LOG_LEVEL_INFO,  "LightsAndShadows", __VA_ARGS__); } while (0)
 #define LOG_ERROR(...) do { if (mod_logger_write) mod_logger_write(MOD_LOG_LEVEL_ERROR, "LightsAndShadows", __VA_ARGS__); } while (0)
 
-#define MOD_VERSION "2.7.0-light"
+#define MOD_VERSION "2.7.1-light"
 
 #ifndef GL_READ_FRAMEBUFFER_BINDING
 #define GL_READ_FRAMEBUFFER_BINDING 0x8CAA
@@ -1439,49 +1439,18 @@ static bool install_inline_hook(inline_hook_t *h, const char *sym, void *hook) {
 
 static volatile int g_effect_applied;
 static volatile int g_drew_since_swap;
-static volatile int g_ui_pending;
-static int g_draw_count[16];
-static GLint g_full_fbo = -1;
-static GLint g_full_vp[4];
-static volatile int g_full_valid;
-static GLint g_world_fbo = -1;
-static GLint g_world_vp[4];
-static volatile int g_world_valid;
-static int g_frame_no;
-static bool g_trace_frame;
-static int g_trace_events;
 
-#define TRACE(...) \
-    do { if (g_trace_frame && g_trace_events < 200) { ++g_trace_events; LOG_INFO(__VA_ARGS__); } } while (0)
 
 static void run_world_effect_on(GLint fbo, const GLint *vp) {
     if (!vp || vp[2] <= 0 || vp[3] <= 0) return;
     int i = g_snap_head;
     if (i < 0) return;
     static int mlog = 0;
-    if (mlog++ % 120 == 0)
+    if (mlog++ % 600 == 0)
         LOG_INFO("world effect: fbo=%d vp=(%d,%d,%d,%d) head=%d",
                  fbo, vp[0], vp[1], vp[2], vp[3], i);
     g_track_enabled = 0;
-    GLint saved = 0;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &saved);
-    const int px = vp[2] / 2;
-    const int pys[3] = { 900, 700, 400 };
-    unsigned char b1[3][4] = {{0}}, b2[3][4] = {{0}};
-    if (p_bind_fb) p_bind_fb(GL_FRAMEBUFFER, (GLuint)fbo);
-    for (int k = 0; k < 3; ++k)
-        glReadPixels(px, pys[k], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, b1[k]);
     gl_render_ex(&g_snap[i], fbo, vp);
-    if (p_bind_fb) p_bind_fb(GL_FRAMEBUFFER, (GLuint)fbo);
-    for (int k = 0; k < 3; ++k)
-        glReadPixels(px, pys[k], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, b2[k]);
-    if (p_bind_fb) p_bind_fb(GL_FRAMEBUFFER, (GLuint)saved);
-    static int dbg = 0;
-    if (dbg++ % 120 == 0)
-        LOG_INFO("sky probe y900 %d,%d,%d -> %d,%d,%d | y700 %d,%d,%d -> %d,%d,%d | y400 %d,%d,%d -> %d,%d,%d",
-                 b1[0][0], b1[0][1], b1[0][2], b2[0][0], b2[0][1], b2[0][2],
-                 b1[1][0], b1[1][1], b1[1][2], b2[1][0], b2[1][1], b2[1][2],
-                 b1[2][0], b1[2][1], b1[2][2], b2[2][0], b2[2][1], b2[2][2]);
     g_track_enabled = 1;
 }
 
@@ -1493,241 +1462,34 @@ static void hook_viewport(int x, int y, int w, int h) {
                 run_world_effect_on(g_last_fbo, g_last_vp);
             g_effect_applied = 1;
         }
-        if (g_trace_frame && (g_cur_vp[2] != w || g_cur_vp[3] != h))
-            TRACE("trace viewport %d,%d %dx%d cur_fbo=%d", x, y, w, h,
-                  (int)g_cur_fbo);
-        g_cur_vp[0] = x; g_cur_vp[1] = y; g_cur_vp[2] = w; g_cur_vp[3] = h;
     }
     ((PFN_viewport)g_ih_viewport.tramp)(x, y, w, h);
 }
 
 static void hook_bindfb(GLenum target, GLuint fbo) {
     if (g_track_enabled &&
-        (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER)) {
-        /* 世界相机通常先渲染到离屏 RT，再 bind(0) 合成到屏幕。
-         * 在绑定默认帧缓冲之前，对“上一个 FBO”执行光影：
-         * 此刻在渲染线程、GL 上下文有效，而且该 RT 即将被合成上屏。 */
-        if (g_trace_frame)
-            TRACE("trace bind fbo=%d vp=%d,%d,%d,%d", (int)fbo,
-                  g_cur_vp[0], g_cur_vp[1], g_cur_vp[2], g_cur_vp[3]);
+        (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER))
         g_cur_fbo = (GLint)fbo;
-    }
     ((PFN_bindfb)g_ih_bindfb.tramp)(target, fbo);
-    if (g_trace_frame && g_trace_events < 120 && fbo != 0) {
-        GLint samples = 0;
-        glGetIntegerv(GL_SAMPLES, &samples);
-        TRACE("trace bind-after fbo=%d samples=%d vp=%d,%d", (int)fbo, (int)samples,
-              g_cur_vp[2], g_cur_vp[3]);
-    }
+}
+
+static void note_draw(void) {
+    if (!g_track_enabled) return;
+    g_drew_since_swap = 1;
+    g_last_fbo = g_cur_fbo;
+    memcpy(g_last_vp, g_cur_vp, sizeof(g_last_vp));
+    g_last_valid = 1;
 }
 
 static void hook_draw_arrays(GLenum mode, GLint first, GLsizei count) {
-    bool inject = false;
-    GLint inj_fbo = 0;
-    if (g_track_enabled) {
-        if (g_cur_fbo >= 0 && g_cur_fbo < 16)
-            ++g_draw_count[g_cur_fbo];
-        if (g_ui_pending) {
-            g_ui_pending = 0;
-            if (!g_effect_applied && g_snap_head >= 0 &&
-                g_snap[g_snap_head].enabled && g_cur_vp[2] > 0) {
-                /* UI 分界时自动探测哪个 FBO 还保有世界内容：读天空位置像素，
-                 * 选最亮的那个（空/已消费的缓冲通常是全黑）。 */
-                GLint saved = 0;
-                glGetIntegerv(GL_FRAMEBUFFER_BINDING, &saved);
-                int best = -1, best_sum = 0;
-                const int py = g_cur_vp[3] > 200 ? g_cur_vp[3] - 180 : g_cur_vp[3] / 2;
-                for (int i = 0; i < 16; ++i) {
-                    if (!p_bind_fb) break;
-                    p_bind_fb(GL_FRAMEBUFFER, (GLuint)i);
-                    unsigned char px4[4] = {0,0,0,0};
-                    glReadPixels(g_cur_vp[2] / 2, py, 1, 1, GL_RGBA,
-                                 GL_UNSIGNED_BYTE, px4);
-                    int sum = px4[0] + px4[1] + px4[2];
-                    if (sum > best_sum) { best_sum = sum; best = i; }
-                }
-                if (p_bind_fb) p_bind_fb(GL_FRAMEBUFFER, (GLuint)saved);
-                static int plog = 0;
-                if (plog++ % 120 == 0)
-                    LOG_INFO("ui pending fired: best=%d sum=%d vp=%d,%d",
-                             best, best_sum, g_cur_vp[2], g_cur_vp[3]);
-                if (best >= 0 && best_sum > 20) {
-                    g_effect_applied = 1;
-                    run_world_effect_on(best, g_cur_vp);
-                }
-            }
-        }
-        if (g_trace_frame && g_trace_events < 120)
-            TRACE("trace drawA fbo=%d vp=%d,%d,%d,%d", (int)g_cur_fbo,
-                  g_cur_vp[0], g_cur_vp[1], g_cur_vp[2], g_cur_vp[3]);
-        if (g_cur_fbo != 0 && g_cur_vp[2] >= 1000 && g_cur_vp[3] >= 700) {
-            g_full_fbo = g_cur_fbo;
-            memcpy(g_full_vp, g_cur_vp, sizeof(g_full_vp));
-            g_full_valid = 1;
-        }
-        /* 世界相机使用带安全区的较小视口，记录它的最后绘制目标 */
-        if (g_cur_fbo != 0 && g_cur_vp[2] > 600 && g_cur_vp[2] < 2300 &&
-            g_cur_vp[3] > 400 && g_cur_vp[3] < 1060) {
-            g_world_fbo = g_cur_fbo;
-            memcpy(g_world_vp, g_cur_vp, sizeof(g_world_vp));
-            g_world_valid = 1;
-        }
-        /* 世界相机使用带安全区的较小视口，记录它的最后绘制目标 */
-        if (g_cur_fbo != 0 && g_cur_vp[2] > 600 && g_cur_vp[2] < 2300 &&
-            g_cur_vp[3] > 400 && g_cur_vp[3] < 1060) {
-            g_world_fbo = g_cur_fbo;
-            memcpy(g_world_vp, g_cur_vp, sizeof(g_world_vp));
-            g_world_valid = 1;
-        }
-        /* 即将全屏合成到 0：先对上一次全屏绘制的离屏目标做光影，
-         * 再让合成把处理后的世界层叠到屏幕（UI 不受影响）。 */
-        g_drew_since_swap = 1;
-        g_last_fbo = g_cur_fbo;
-        memcpy(g_last_vp, g_cur_vp, sizeof(g_last_vp));
-        g_last_valid = 1;
-    }
-    if (inject)
-        run_world_effect_on(inj_fbo, g_world_vp);
+    note_draw();
     ((PFN_draw_arrays)g_ih_draw_arrays.tramp)(mode, first, count);
 }
 
 static void hook_draw_elements(GLenum mode, GLsizei count, GLenum type,
                                const void *indices) {
-    bool inject = false;
-    GLint inj_fbo = 0;
-    if (g_track_enabled) {
-        if (g_cur_fbo >= 0 && g_cur_fbo < 16)
-            ++g_draw_count[g_cur_fbo];
-        if (g_ui_pending) {
-            g_ui_pending = 0;
-            if (!g_effect_applied && g_snap_head >= 0 &&
-                g_snap[g_snap_head].enabled && g_cur_vp[2] > 0) {
-                /* UI 分界时自动探测哪个 FBO 还保有世界内容：读天空位置像素，
-                 * 选最亮的那个（空/已消费的缓冲通常是全黑）。 */
-                GLint saved = 0;
-                glGetIntegerv(GL_FRAMEBUFFER_BINDING, &saved);
-                int best = -1, best_sum = 0;
-                const int py = g_cur_vp[3] > 200 ? g_cur_vp[3] - 180 : g_cur_vp[3] / 2;
-                for (int i = 1; i < 8; ++i) {
-                    if (!p_bind_fb) break;
-                    p_bind_fb(GL_FRAMEBUFFER, (GLuint)i);
-                    unsigned char px4[4] = {0,0,0,0};
-                    glReadPixels(g_cur_vp[2] / 2, py, 1, 1, GL_RGBA,
-                                 GL_UNSIGNED_BYTE, px4);
-                    int sum = px4[0] + px4[1] + px4[2];
-                    if (sum > best_sum) { best_sum = sum; best = i; }
-                }
-                if (p_bind_fb) p_bind_fb(GL_FRAMEBUFFER, (GLuint)saved);
-                if (best > 0 && best_sum > 20) {
-                    g_effect_applied = 1;
-                    run_world_effect_on(best, g_cur_vp);
-                }
-            }
-        }
-        if (g_trace_frame && g_trace_events < 120)
-            TRACE("trace drawE fbo=%d vp=%d,%d,%d,%d n=%d", (int)g_cur_fbo,
-                  g_cur_vp[0], g_cur_vp[1], g_cur_vp[2], g_cur_vp[3], (int)count);
-        if (g_cur_fbo != 0 && g_cur_vp[2] >= 1000 && g_cur_vp[3] >= 700) {
-            g_full_fbo = g_cur_fbo;
-            memcpy(g_full_vp, g_cur_vp, sizeof(g_full_vp));
-            g_full_valid = 1;
-        }
-        if (g_cur_fbo == 0 && g_world_valid && g_world_fbo != 0 &&
-            g_drew_since_swap && !g_effect_applied && g_snap_head >= 0) {
-            inject = true;
-            inj_fbo = g_world_fbo;
-            g_effect_applied = 1;
-        }
-        g_drew_since_swap = 1;
-        g_last_fbo = g_cur_fbo;
-        memcpy(g_last_vp, g_cur_vp, sizeof(g_last_vp));
-        g_last_valid = 1;
-    }
-    if (inject)
-        run_world_effect_on(inj_fbo, g_world_vp);
+    note_draw();
     ((PFN_draw_elements)g_ih_draw_elems.tramp)(mode, count, type, indices);
-}
-
-static void hook_clear(GLbitfield mask) {
-    GLint fbo = 0;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
-    if (g_trace_frame && g_trace_events < 120)
-        TRACE("trace clear fbo=%d mask=%d vp=%d,%d,%d,%d", (int)fbo, (int)mask,
-              g_cur_vp[0], g_cur_vp[1], g_cur_vp[2], g_cur_vp[3]);
-    ((PFN_clear)g_ih_clear.tramp)(mask);
-}
-
-static void hook_blitfb(GLint sx0, GLint sy0, GLint sx1, GLint sy1,
-                        GLint dx0, GLint dy0, GLint dx1, GLint dy1,
-                        GLbitfield mask, GLenum filter) {
-    GLint read_fbo = 0, draw_fbo = 0;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
-    if (g_trace_frame && g_trace_events < 120)
-        TRACE("trace blit %d->%d %dx%d", (int)read_fbo, (int)draw_fbo,
-              (int)(sx1 - sx0), (int)(sy1 - sy0));
-    ((PFN_blitfb)g_ih_blitfb.tramp)(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1,
-                                    mask, filter);
-    if (g_track_enabled && g_drew_since_swap && !g_effect_applied &&
-        g_snap_head >= 0 && draw_fbo != 0 && draw_fbo != read_fbo) {
-        g_effect_applied = 1;
-        run_world_effect_on(draw_fbo, g_full_vp);
-    }
-}
-
-static patch_hook_id_t g_hook_ui_begin = PATCH_HOOK_INVALID_ID;
-static patch_hook_id_t g_ui_hooks[160];
-static int g_ui_hook_count;
-
-static bool on_setup_rendering_ui_prefix(patch_handle_t instance, void **args,
-                                         const patch_method_signature_t *sig,
-                                         void *result) {
-    (void)instance; (void)sig; (void)result; (void)args;
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
-        bool gm = main_bool("gameMenu", true);
-        bool sp = main_bool("showSplash", true);
-        LOG_INFO("DrawInterface hook fired: gameMenu=%d showSplash=%d",
-                 gm ? 1 : 0, sp ? 1 : 0);
-    }
-    return false;  /* UI 注入暂不使用 */
-}
-
-static bool install_ui_begin_hook(void) {
-    patch_handle_t main_cls = patchlib_type_get_type("Terraria", "Main");
-    if (!main_cls) { LOG_ERROR("找不到 Terraria.Main"); return false; }
-
-    tefstd_vector_t methods;
-    tefstd_vector_init(&methods, sizeof(patch_handle_t));
-    if (!patchlib_type_get_methods(main_cls, false, &methods)) {
-        LOG_ERROR("枚举 Main 方法失败");
-        tefstd_vector_destroy(&methods);
-        return false;
-    }
-    for (size_t i = 0; i < tefstd_vector_size(&methods); ++i) {
-        patch_handle_t m = *(patch_handle_t *)tefstd_vector_at(&methods, i);
-        if (!patchlib_is_valid(m)) continue;
-        const char *name = patchlib_method_get_name(m);
-        if (!name || strncmp(name, "DrawInterface", 13) != 0) continue;
-        if (patchlib_method_get_param_count(m) != 0) continue;
-        if (g_ui_hook_count >= (int)(sizeof(g_ui_hooks) / sizeof(g_ui_hooks[0])))
-            break;
-        patch_hook_id_t id = patchlib_install_prepost_hook(
-            m, on_setup_rendering_ui_prefix, NULL);
-        if (id != PATCH_HOOK_INVALID_ID)
-            g_ui_hooks[g_ui_hook_count++] = id;
-    }
-    tefstd_vector_destroy(&methods);
-    patchlib_free(main_cls);
-
-    if (g_ui_hook_count == 0) {
-        LOG_ERROR("没有可用的 DrawInterface_* 钩子");
-        return false;
-    }
-    g_hook_ui_begin = g_ui_hooks[0];
-    LOG_INFO("已挂 %d 个 DrawInterface_* 钩子（UI 起点注入）", g_ui_hook_count);
-    return true;
 }
 
 static bool install_gl_tracking_hooks(void) {
@@ -1736,8 +1498,6 @@ static bool install_gl_tracking_hooks(void) {
     ok &= install_inline_hook(&g_ih_bindfb, "glBindFramebuffer", (void *)hook_bindfb);
     ok &= install_inline_hook(&g_ih_draw_arrays, "glDrawArrays", (void *)hook_draw_arrays);
     ok &= install_inline_hook(&g_ih_draw_elems, "glDrawElements", (void *)hook_draw_elements);
-    ok &= install_inline_hook(&g_ih_blitfb, "glBlitFramebuffer", (void *)hook_blitfb);
-    ok &= install_inline_hook(&g_ih_clear, "glClear", (void *)hook_clear);
     return ok;
 }
 
@@ -1764,13 +1524,6 @@ static void patch_bytes(void *dst, const void *src) {
 static EGLBoolean hook_swap(EGLDisplay dpy, EGLSurface surf) {
     g_effect_applied = 0;
     g_drew_since_swap = 0;
-    g_ui_pending = 0;
-    g_full_valid = 0;
-    g_world_valid = 0;
-    memset(g_draw_count, 0, sizeof(g_draw_count));
-    ++g_frame_no;
-    g_trace_frame = (g_frame_no % 300) == 0;
-    g_trace_events = 0;
     if (!g_in_hook && !g_world_only) {
         g_in_hook = 1;
         int i = g_snap_head;
@@ -1880,7 +1633,7 @@ static void on_draw(patch_handle_t instance, void **args, void *result,
 
 static const kernel_mod_info_t g_info = {
     .pkg_id = "lzup.lightsandshadows",
-    .version_code = 26,
+    .version_code = 27,
     .api_version = 1,
     .version = MOD_VERSION,
 };
@@ -1927,12 +1680,6 @@ static void init_mod(kernel_mod_handle_t *handle) {
 static void cleanup_mod(kernel_mod_handle_t *handle) {
     (void)handle;
     uninstall_swap_hook();
-    for (int i = 0; i < g_ui_hook_count; ++i) {
-        if (g_ui_hooks[i] != PATCH_HOOK_INVALID_ID)
-            patchlib_uninstall_hook(g_ui_hooks[i]);
-    }
-    g_ui_hook_count = 0;
-    g_hook_ui_begin = PATCH_HOOK_INVALID_ID;
     if (g_hook_world != PATCH_HOOK_INVALID_ID) {
         patchlib_uninstall_hook(g_hook_world);
         g_hook_world = PATCH_HOOK_INVALID_ID;
