@@ -50,7 +50,7 @@ void (*mod_logger_write)(mod_log_level_t level, const char* tag, const char* fmt
 #define LOG_INFO(...)  do { if (mod_logger_write) mod_logger_write(MOD_LOG_LEVEL_INFO,  "LightsAndShadows", __VA_ARGS__); } while (0)
 #define LOG_ERROR(...) do { if (mod_logger_write) mod_logger_write(MOD_LOG_LEVEL_ERROR, "LightsAndShadows", __VA_ARGS__); } while (0)
 
-#define MOD_VERSION "2.7.1-light"
+#define MOD_VERSION "2.7.2-light"
 
 #ifndef GL_READ_FRAMEBUFFER_BINDING
 #define GL_READ_FRAMEBUFFER_BINDING 0x8CAA
@@ -1462,6 +1462,7 @@ static void hook_viewport(int x, int y, int w, int h) {
                 run_world_effect_on(g_last_fbo, g_last_vp);
             g_effect_applied = 1;
         }
+        g_cur_vp[0] = x; g_cur_vp[1] = y; g_cur_vp[2] = w; g_cur_vp[3] = h;
     }
     ((PFN_viewport)g_ih_viewport.tramp)(x, y, w, h);
 }
@@ -1633,7 +1634,7 @@ static void on_draw(patch_handle_t instance, void **args, void *result,
 
 static const kernel_mod_info_t g_info = {
     .pkg_id = "lzup.lightsandshadows",
-    .version_code = 27,
+    .version_code = 28,
     .api_version = 1,
     .version = MOD_VERSION,
 };
