@@ -6,19 +6,35 @@
 // 缩放叠加 → 光减阴影 → additive 叠回。
 //
 // ---------------------------------------------------------------------------
-// v2.4：仿原版的「光 − 阴影」屏幕后处理（感谢 yiyang233 大佬的思路）
+// v2.7：只看世界的「光 − 阴影」后处理（UI / HUD 不受影响）
 // ---------------------------------------------------------------------------
-//   绘制走原生 GL 屏幕后处理（eglSwapBuffers 钩子，在交换之前画）：
-//     · 光：以太阳位置为中心的宽光晕（加色），颜色随一天时刻变化
-//     · 阴影：本帧缩到 1/3，按蓝通道 + 亮度提取遮挡（树/图格/建筑都会进阴影图）
-//     · 光柱：阴影沿太阳方向逐层放大叠加成条纹，「光 − 阴影」漏出丁达尔光柱
-//   光按 additive 叠回场景，不破坏 alpha。
+//   绘制时机（参考 aether_kernel 的 render_hook 思路）：
+//     1) Hook UnityEngine.Camera.FireOnPostRender，只处理
+//        XNAUnityRunner.WorldCameraSettings.Camera 这一颗世界相机；
+//     2) 发一次 17×3 的 Graphics.Internal_BlitMaterial5 marker blit，
+//        把真正的 GL 绘制转交给渲染线程；
+//     3) 内联 hook glViewport(17,3) 命中后，在 LAST_DRAW
+//        （由 glBindFramebuffer / glDrawArrays / glDrawElements 跟踪到的
+//         最近一次真实绘制的 FBO + 视口）上执行后处理；
+//     4) UI 相机随后绘制，因此 HUD / 背包 / Mod 面板不会被光影染色。
+//     世界相机/marker 不可用时才回退到 eglSwapBuffers（此时 UI 也会受影响）。
 //
-//   太阳位置直接取游戏自己算好的 Main.LastCelestialBodyPosition，和天上那颗太阳对齐；
-//   读不到才退回自己的圆弧（且不画亮核，避免出现第二颗太阳）。
+//   效果：
+//     · 光：以太阳位置为中心的宽光晕（加色），颜色随一天时刻变化；
+//     · 阴影：本帧缩到 1/3，按蓝通道 + 亮度提取遮挡；
+//     · 光柱：阴影沿太阳方向逐层放大叠加成条纹，漏出丁达尔光柱；
+//     · 光色：黄光 / 白光 / 彩光（rainbow，uniform 分支，关闭时不计算光谱）；
+//     · 阴影表现：减光压暗（默认）/ 提亮；
+//     · 地下：从地表下 2 格到岩石层之间，光晕强度和光圈半径随深度渐隐，
+//       而不是硬性关闭。
 //
-//   状态由 Main.DrawInterface_36_Cursor 的 postfix 读出来写进快照（游戏线程），
-//   渲染线程只读快照 —— 避免跨线程读游戏数据。
+//   太阳位置按原版 GetSunPos 的算法推算；状态由 Main.DrawInterface_36_Cursor
+//   的 postfix 写入快照（游戏线程），渲染线程只读快照。
+//
+//   配置：<私有目录>/config.json（TEFManager）与 ls_settings.txt 覆盖：
+//     enabled / quality / ray_samples / shadow_div / glow / rays /
+//     shadow_strength / light_color(warm|white|rainbow) /
+//     shadow_mode(darken|brighten) / sun。
 //
 // 读属性：0 参 getter 一律走 patchlib_method_get_pointer **原生直调**。
 // （历史原因：旧内核在 c7827b8 之前，FFI 的结构体返回编组有 bug，Vector2 恒为 (0,0)；
