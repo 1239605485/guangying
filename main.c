@@ -66,7 +66,7 @@ void (*mod_logger_write)(mod_log_level_t level, const char* tag, const char* fmt
 #define LOG_INFO(...)  do { if (mod_logger_write) mod_logger_write(MOD_LOG_LEVEL_INFO,  "LightsAndShadows", __VA_ARGS__); } while (0)
 #define LOG_ERROR(...) do { if (mod_logger_write) mod_logger_write(MOD_LOG_LEVEL_ERROR, "LightsAndShadows", __VA_ARGS__); } while (0)
 
-#define MOD_VERSION "2.7.2-light"
+#define MOD_VERSION "2.7.3-light"
 
 #ifndef GL_READ_FRAMEBUFFER_BINDING
 #define GL_READ_FRAMEBUFFER_BINDING 0x8CAA
@@ -1434,17 +1434,48 @@ static bool install_inline_hook(inline_hook_t *h, const char *sym, void *hook) {
     void *fn = dlsym(gles, sym);
     if (!fn) { LOG_ERROR("找不到 %s", sym); return false; }
 
-    unsigned char first[20];
+    unsigned char first[24];
     memcpy(first, fn, sizeof(first));
+
+    /* 支持的入口布局（可能有 bti c 前缀）：
+     *   [bti c]
+     *   mrs x16, TPIDR_EL0
+     *   ldr x16, [x16, #imm]
+     *   cbz x16, +0x14
+     *   ldr x16, [x16, #imm]
+     *   br  x16
+     * bti 保留在原入口，只在其后写入跳转，避免 BTI 校验失败。 */
+    const uint32_t *w = (const uint32_t *)first;
+    int off = 0;
+    if (w[0] == 0xD503245Fu)      /* bti c */
+        off = 4;
+    const uint32_t *st = (const uint32_t *)(first + off);
+    const bool stub_ok =
+        st[0] == 0xD53BD050u &&                  /* mrs x16, TPIDR_EL0 */
+        (st[1] & 0xFFC003FFu) == 0xF9400210u &&  /* ldr x16,[x16,#imm] */
+        (st[2] & 0xFF00001Fu) == 0xB4000010u &&  /* cbz x16, ... */
+        (st[3] & 0xFFC003FFu) == 0xF9400210u &&  /* ldr x16,[x16,#imm] */
+        st[4] == 0xD61F0200u;                    /* br x16 */
+    if (!stub_ok) {
+        LOG_ERROR("%s 入口布局不匹配（bti/pac 或其他驱动实现），跳过 GL 钩子", sym);
+        return false;
+    }
+
     void *tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (tramp == MAP_FAILED) { LOG_ERROR("%s trampoline mmap 失败", sym); return false; }
-    memcpy(tramp, first, sizeof(first));
-    write_abs_jump((unsigned char *)tramp + 20, (unsigned char *)fn + 20);
+    /* 复制 bti（若有）+ 20 字节 stub，然后在后面跳回原函数 offset+20 */
+    memcpy(tramp, first, (size_t)off);
+    memcpy((unsigned char *)tramp + off, st, 20);
+    write_abs_jump((unsigned char *)tramp + off + 20,
+                   (unsigned char *)fn + off + 20);
 
-    if (make_rwx(fn, 16) != 0) { LOG_ERROR("%s mprotect 失败", sym); return false; }
-    write_abs_jump(fn, hook);
-    __builtin___clear_cache((char *)fn, (char *)fn + 16);
+    if (make_rwx((unsigned char *)fn + off, 16) != 0) {
+        LOG_ERROR("%s mprotect 失败", sym);
+        return false;
+    }
+    write_abs_jump((unsigned char *)fn + off, hook);
+    __builtin___clear_cache((char *)fn + off, (char *)fn + off + 16);
 
     h->fn = fn;
     h->tramp = tramp;
@@ -1650,7 +1681,7 @@ static void on_draw(patch_handle_t instance, void **args, void *result,
 
 static const kernel_mod_info_t g_info = {
     .pkg_id = "lzup.lightsandshadows",
-    .version_code = 28,
+    .version_code = 29,
     .api_version = 1,
     .version = MOD_VERSION,
 };
@@ -1679,7 +1710,8 @@ static void init_mod(kernel_mod_handle_t *handle) {
     const bool world_hook_ok = install_world_hook();
     g_world_only = vp_hook_ok && world_hook_ok;
     if (!g_world_only)
-        LOG_ERROR("世界相机/marker 钩子不可用，回退 eglSwapBuffers（HUD/GUI 也会被光影影响）");
+        LOG_ERROR("世界相机/marker/GL 钩子不可用，回退 eglSwapBuffers"
+                  "（游戏可正常进入，但 HUD/GUI 也会被光影影响）");
 
     if (!install_swap_hook()) LOG_ERROR("eglSwapBuffers 钩子安装失败");
 
