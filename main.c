@@ -50,7 +50,14 @@ void (*mod_logger_write)(mod_log_level_t level, const char* tag, const char* fmt
 #define LOG_INFO(...)  do { if (mod_logger_write) mod_logger_write(MOD_LOG_LEVEL_INFO,  "LightsAndShadows", __VA_ARGS__); } while (0)
 #define LOG_ERROR(...) do { if (mod_logger_write) mod_logger_write(MOD_LOG_LEVEL_ERROR, "LightsAndShadows", __VA_ARGS__); } while (0)
 
-#define MOD_VERSION "2.6.5-light"
+#define MOD_VERSION "2.7.0-light"
+
+#ifndef GL_READ_FRAMEBUFFER_BINDING
+#define GL_READ_FRAMEBUFFER_BINDING 0x8CAA
+#endif
+#ifndef GL_DRAW_FRAMEBUFFER_BINDING
+#define GL_DRAW_FRAMEBUFFER_BINDING 0x8CA6
+#endif
 
 /* ============================================================================
  * 配置
@@ -81,7 +88,8 @@ static int   g_shadow_div = 3;      /* 阴影图 = 画面 1/N */
 static float g_cfg_glow   = 0.60f;
 static float g_cfg_rays   = 0.55f;
 static float g_cfg_shadow = 1.35f;  /* 阴影强度 0.3..2.5，1.0 = 基准 */
-static int   g_light_color = 0;     /* 0 = 黄光（默认），1 = 白光 */
+static int   g_light_color = 0;     /* 0=黄光 1=白光 2=彩光 */
+static int   g_shadow_bright = 0;   /* 0=减光压暗（原版观感） 1=提亮 */
 static float g_cfg_sun    = -1.0f;
 static char  g_private_dir[1024];
 
@@ -193,9 +201,15 @@ static void read_config_json(void) {
 
             g_cfg_shadow = clampf((float)json_int(o, "shadow_strength", 135) / 100.0f,
                                   0.3f, 2.5f);
+            char sm[16];
+            json_str(o, "shadow_mode", sm, sizeof(sm), "darken");
+            g_shadow_bright = (!strcmp(sm, "brighten") || !strcmp(sm, "bright")) ? 1 : 0;
+
             char lc[16];
             json_str(o, "light_color", lc, sizeof(lc), "warm");
-            g_light_color = (!strcmp(lc, "white") || !strcmp(lc, "cool")) ? 1 : 0;
+            if (!strcmp(lc, "white") || !strcmp(lc, "cool")) g_light_color = 1;
+            else if (!strcmp(lc, "rainbow") || !strcmp(lc, "color") || !strcmp(lc, "colour")) g_light_color = 2;
+            else g_light_color = 0;
 
             char q[16];
             json_str(o, "quality", q, sizeof(q), "balanced");
@@ -236,9 +250,13 @@ static void read_settings_txt(void) {
         else if (!strcmp(key, "shadow")) g_shadow_div = (int)clampf(v, 2.0f, 6.0f);
         else if (!strcmp(key, "shadow_strength") || !strcmp(key, "shadowstr"))
             g_cfg_shadow = clampf(v, 0.3f, 2.5f);
+        else if (!strcmp(key, "shadow_mode") || !strcmp(key, "shadowmode"))
+            g_shadow_bright = (!strncmp(val, "bright", 6) || !strncmp(val, "1", 1)) ? 1 : 0;
         else if (!strcmp(key, "light") || !strcmp(key, "light_color") ||
                  !strcmp(key, "color"))
-            g_light_color = (!strncmp(val, "white", 5) || !strncmp(val, "1", 1)) ? 1 : 0;
+            if (!strncmp(val, "rainbow", 7) || !strncmp(val, "color", 5)) g_light_color = 2;
+            else if (!strncmp(val, "white", 5) || !strncmp(val, "1", 1)) g_light_color = 1;
+            else g_light_color = 0;
         else if (!strcmp(key, "sun")) g_cfg_sun = v;
     }
     fclose(f);
@@ -354,6 +372,7 @@ typedef struct {
     float warmR, warmG, warmB;   /* 光晕颜色 */
     float gradeR, gradeG, gradeB;/* 黄光/白光的整屏色温 */
     float glowA;                 /* 光晕强度 */
+    float radius_scale;          /* 光圈半径系数：地下随深度收缩 */
     float topR, topG, topB;      /* 天空顶部色（乘法） */
     float botR, botG, botB;      /* 地平线色（乘法） */
     float vignette;              /* 暗角强度 0..1 */
@@ -438,7 +457,15 @@ static void compute_light(light_snap_t *s) {
         s->warmG = 0.70f + 0.05f * w;
         s->warmB = 0.50f - 0.04f * w;
     }
-    if (g_light_color == 1) {
+    if (g_light_color == 2) {
+        /* 彩光：基础色保持中性，彩色由 shader 里的光谱混合产生 */
+        s->warmR = 1.00f;
+        s->warmG = 0.98f;
+        s->warmB = 0.96f;
+        s->gradeR = 1.0f;
+        s->gradeG = 1.0f;
+        s->gradeB = 1.0f;
+    } else if (g_light_color == 1) {
         s->warmR = 0.96f;
         s->warmG = 0.98f;
         s->warmB = 1.00f;
@@ -453,6 +480,7 @@ static void compute_light(light_snap_t *s) {
         s->gradeB = day ? 0.84f : 0.93f;
     }
 
+    s->radius_scale = 1.0f;
     s->glowA = intensity * g_cfg_glow;
     if (s->glowA > 1.2f) s->glowA = 1.2f;
 
@@ -507,7 +535,7 @@ static int g_scene_w, g_scene_h, g_shadow_w, g_shadow_h, g_light_w, g_light_h;
 typedef struct {
     GLuint prog;
     GLint  apos, center, size, shadow, res, sun, color, beam, rays, shadow_k,
-           shadow_strength, zoom;
+           shadow_strength, zoom, rainbow, brighten, radius_scale;
     int    taps;
     int    state;                 /* 0=未编译 1=可用 -1=失败 */
 } post_variant_t;
@@ -638,11 +666,14 @@ static const char *FS_LIGHT =
     "uniform float uShadowK;\n"
     "uniform float uShadowStrength;\n"
     "uniform float uZoom;\n"
+    "uniform float uRainbow;\n"
+    "uniform float uBrighten;\n"
+    "uniform float uRadiusScale;\n"
     "void main(){\n"
     "  vec2 uv = gl_FragCoord.xy / uRes;\n"
     "  vec2 d = (uv - uSun) * vec2(uRes.x / uRes.y, 1.0);\n"
     "  float r = length(d);\n"
-    "  float fade = max(0.0, 1.0 - r / 1.15);\n"
+    "  float fade = max(0.0, 1.0 - r / max(0.05, 1.15 * uRadiusScale));\n"
     "  float fall = fade * fade;\n"
     "  float shade = 0.0;\n"
     "  for (int i = 0; i < RAY_TAPS; ++i) {\n"
@@ -655,8 +686,21 @@ static const char *FS_LIGHT =
     "    }\n"
     "  }\n"
     "  shade = clamp(shade * 0.09 * uShadowK * uRays * uShadowStrength, 0.0, 1.0);\n"
+    /* 彩色光：只在 uRainbow=1 时计算光谱色；黄/白光走 uniform 分支，不付这部分开销。 */
+    "  vec3 col = uColor;\n"
+    "  if (uRainbow > 0.5) {\n"
+    "    vec3 rainbow = 0.5 + 0.5 * cos(6.28318 * (vec3(0.0, 0.33, 0.67)\n"
+    "                 + uv.x * 0.65 + uv.y * 0.35));\n"
+    "    col = mix(uColor, rainbow, 0.55);\n"
+    "  }\n"
+    /* uBrighten=1：阴影提亮；否则保留原版“减光压暗”的观感。 */
     "  float lit = max(0.0, 1.0 - 0.96 * shade);\n"
-    "  gl_FragColor = vec4(uColor * fall * uBeam * lit, 1.0);\n"
+    "  float gain = 1.0;\n"
+    "  if (uBrighten > 0.5) {\n"
+    "    lit = 0.75 + 0.25 * (1.0 - shade);\n"
+    "    gain = 1.35;\n"
+    "  }\n"
+    "  gl_FragColor = vec4(col * fall * uBeam * lit * gain, 1.0);\n"
     "}\n";
 
 /* —— 把降采样的光照图叠回场景，并做黄光/白光的整屏色温 —— */
@@ -667,8 +711,9 @@ static const char *FS_COMPOSITE =
     "uniform vec3 uGrade;\n"
     "varying vec2 vUV;\n"
     "void main(){\n"
-    "  vec3 scene = texture2D(uScene, vUV).rgb * uGrade;\n"
-    "  gl_FragColor = vec4(scene + texture2D(uLight, vUV).rgb, 1.0);\n"
+    "  vec4 sc = texture2D(uScene, vUV);\n"
+    "  vec3 scene = sc.rgb * uGrade;\n"
+    "  gl_FragColor = vec4(scene + texture2D(uLight, vUV).rgb, sc.a);\n"
     "}\n";
 
 static GLuint compile_shader(GLenum type, const char *src, const char *tag) {
@@ -760,6 +805,9 @@ static int post_build(post_variant_t *v, int taps) {
     v->shadow_k  = glGetUniformLocation(prog, "uShadowK");
     v->shadow_strength = glGetUniformLocation(prog, "uShadowStrength");
     v->zoom      = glGetUniformLocation(prog, "uZoom");
+    v->rainbow   = glGetUniformLocation(prog, "uRainbow");
+    v->brighten  = glGetUniformLocation(prog, "uBrighten");
+    v->radius_scale = glGetUniformLocation(prog, "uRadiusScale");
     v->center    = glGetUniformLocation(prog, "uCenter");
     v->size      = glGetUniformLocation(prog, "uSize");
     if (v->apos < 0) {
@@ -872,6 +920,9 @@ static bool gl_build(void) {
 
 /* 把默认帧缓冲读进场景纹理；1=成功 */
 static int fill_scene(int W, int H) {
+    GLint src_fbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &src_fbo);
+
     glBindTexture(GL_TEXTURE_2D, g_scene_tex);
     if (g_scene_w != W || g_scene_h != H) {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
@@ -880,21 +931,23 @@ static int fill_scene(int W, int H) {
         if (p_bind_fb && g_fbo_scene) {
             p_bind_fb(GL_FRAMEBUFFER, g_fbo_scene);
             p_fb_tex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_scene_tex, 0);
-            p_bind_fb(GL_FRAMEBUFFER, 0);
+            /* 恢复调用前的 FBO，别把目标重置成 0 */
+            p_bind_fb(GL_FRAMEBUFFER, (GLuint)src_fbo);
         }
     }
 
     glGetError();
     if (g_use_blit && p_blit && g_fbo_scene) {
-        p_bind_fb(GL_READ_FRAMEBUFFER, 0);
+        p_bind_fb(GL_READ_FRAMEBUFFER, (GLuint)src_fbo);
         p_bind_fb(GL_DRAW_FRAMEBUFFER, g_fbo_scene);
         p_blit(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        p_bind_fb(GL_FRAMEBUFFER, 0);
+        p_bind_fb(GL_FRAMEBUFFER, (GLuint)src_fbo);
         if (glGetError() == GL_NO_ERROR) return 1;
         glGetError();
         g_use_blit = 0;
     }
 
+    if (p_bind_fb) p_bind_fb(GL_FRAMEBUFFER, (GLuint)src_fbo);
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, W, H);
     if (glGetError() == GL_NO_ERROR) return 1;
     return 0;
@@ -928,14 +981,20 @@ static void bind_quad(GLuint prog, GLint apos, GLint ucen, GLint usz, float hw, 
     glVertexAttribPointer((GLuint)apos, 2, GL_FLOAT, GL_FALSE, 0, 0);
 }
 
-static void gl_render(const light_snap_t *s) {
+static void gl_render_ex(const light_snap_t *s, int target_fbo, const int *vp_override) {
     if (!s->enabled) return;
     if (!gl_build()) return;
 
     GLint vp[4] = { 0, 0, 0, 0 };
-    glGetIntegerv(GL_VIEWPORT, vp);
+    if (vp_override) {
+        vp[0] = vp_override[0]; vp[1] = vp_override[1];
+        vp[2] = vp_override[2]; vp[3] = vp_override[3];
+    } else {
+        glGetIntegerv(GL_VIEWPORT, vp);
+    }
     GLint W = vp[2], H = vp[3];
     if (W <= 0 || H <= 0) return;
+    const GLuint out_fbo = target_fbo >= 0 ? (GLuint)target_fbo : 0;
 
     static int first = 1;
     if (first) {
@@ -971,6 +1030,8 @@ static void gl_render(const light_snap_t *s) {
     glDisable(GL_CULL_FACE);
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, W, H);
+    if (target_fbo >= 0 && p_bind_fb)
+        p_bind_fb(GL_FRAMEBUFFER, (GLuint)target_fbo);
     glActiveTexture(GL_TEXTURE0);
 
     if (g_mode == 0) g_mode = gl_probe_mode(W, H);
@@ -1004,7 +1065,7 @@ static void gl_render(const light_snap_t *s) {
                 glUniform1i(u_shadow_scene, 0);
                 glBindTexture(GL_TEXTURE_2D, g_scene_tex);
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-                p_bind_fb(GL_FRAMEBUFFER, 0);
+                p_bind_fb(GL_FRAMEBUFFER, out_fbo);
                 glViewport(0, 0, W, H);
             }
         }
@@ -1038,8 +1099,11 @@ static void gl_render(const light_snap_t *s) {
                 glUniform1f(pp->shadow_strength, g_cfg_shadow);
                 /* 采样少的时候把步长拉大，让光柱长度和 30 采样时接近 */
                 glUniform1f(pp->zoom, 3.2f / (float)pp->taps);
+                glUniform1f(pp->rainbow, g_light_color == 2 ? 1.0f : 0.0f);
+                glUniform1f(pp->brighten, g_shadow_bright ? 1.0f : 0.0f);
+                glUniform1f(pp->radius_scale, s->radius_scale > 0.05f ? s->radius_scale : 0.05f);
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-                p_bind_fb(GL_FRAMEBUFFER, 0);
+                p_bind_fb(GL_FRAMEBUFFER, out_fbo);
                 glViewport(0, 0, W, H);
 
                 /* —— 合成：场景做黄/白色温，再叠回低分辨率光照图 —— */
@@ -1100,14 +1164,586 @@ static void gl_render(const light_snap_t *s) {
     glViewport(pVp[0], pVp[1], pVp[2], pVp[3]);
 }
 
+static void gl_render(const light_snap_t *s) {
+    gl_render_ex(s, -1, NULL);
+}
+
 /* ============================================================================
  * 五、eglSwapBuffers 钩子
  * ========================================================================== */
 
+/* ============================================================================
+ * 世界相机后处理（参考 aether_kernel 的 render_hook）
+ *
+ * 原实现挂在 eglSwapBuffers：此时 HUD/Mod GUI 已经画进后缓冲，光影会把 UI
+ * 一起染色/压暗。改为挂 UnityEngine.Camera.FireOnPostRender，只对
+ * XNAUnityRunner.WorldCameraSettings.Camera 这一次相机回调执行，此时世界
+ * 已画完、UICamera 还没开始，正好只影响世界层。
+ *
+ * FireOnPostRender 是 Unity 的标准后处理回调，GL 状态可用；这里直接调用
+ * 现有 gl_render（当前 FBO/视口就是世界目标），不需要 Aether 的 17x3
+ * marker blit。若该 Hook 安装失败，才回退到 eglSwapBuffers（UI 会受影响）。
+ * ========================================================================== */
+static int make_rwx(void *addr, size_t len);
+static void patch_bytes(void *dst, const void *src);
+
+static void *(*p_gchandle_new)(void *, int);
+static void *g_marker_handles[3];
+
+static volatile int g_in_hook;
+static patch_hook_id_t g_hook_world = PATCH_HOOK_INVALID_ID;
+static bool g_world_only;
+static patch_handle_t g_f_world_instance, g_f_world_settings, g_f_world_camera;
+static patch_handle_t g_f_ui_settings, g_f_ui_camera;
+
+/* —— 17x3 marker blit：把 GL 调用从主线程转交给渲染线程 ——
+ * Camera.FireOnPostRender 回调里没有当前 GL 上下文（glCreateShader 返回 0），
+ * 所以不能直接 gl_render。Aether 的做法是发一次 17x3 的 Graphics.Blit，
+ * 再在 glViewport(17,3) 钩子里执行真正绘制。这里照做，但用
+ * “最近一次非 marker 的 viewport + 其 FBO”作为世界目标，省掉额外
+ * glBindFramebuffer/glDraw* 钩子。 */
+static patch_handle_t g_marker_rt, g_marker_src, g_marker_mat, g_marker_blit;
+static bool g_marker_ready, g_marker_tried;
+static volatile int g_marker_pending;
+static volatile int g_gl_vp_valid;
+static int g_gl_fbo;
+static int g_gl_vp[4];
+
+static void *world_camera_obj(void) {
+    if (!g_f_world_instance || !g_f_world_settings || !g_f_world_camera) return NULL;
+    void **slot = (void **)patchlib_field_get_pointer(g_f_world_instance, NULL);
+    void *runner = slot ? *slot : NULL;
+    if (!runner) return NULL;
+    slot = (void **)patchlib_field_get_pointer(g_f_world_settings, runner);
+    void *ws = slot ? *slot : NULL;
+    if (!ws) return NULL;
+    slot = (void **)patchlib_field_get_pointer(g_f_world_camera, ws);
+    return slot ? *slot : NULL;
+}
+
+static bool marker_setup(void) {
+    if (g_marker_ready) return true;
+    if (g_marker_tried) return false;
+    g_marker_tried = true;
+
+    patch_handle_t rt_cls = patchlib_type_get_type("UnityEngine", "RenderTexture");
+    patch_handle_t tex_cls = patchlib_type_get_type("UnityEngine", "Texture2D");
+    patch_handle_t mat_cls = patchlib_type_get_type("UnityEngine", "Material");
+    patch_handle_t gfx_cls = patchlib_type_get_type("UnityEngine", "Graphics");
+    patch_handle_t dev_cls =
+        patchlib_type_get_type("Microsoft.Xna.Framework.Graphics", "GraphicsDevice");
+    if (!rt_cls || !tex_cls || !mat_cls || !gfx_cls || !dev_cls) {
+        LOG_ERROR("marker：缺少 UnityEngine.RenderTexture/Texture2D/Material/Graphics 或 GraphicsDevice");
+        return false;
+    }
+
+    LOG_INFO("marker: step1 RenderTexture");
+    patch_handle_t rt = patchlib_type_new_instance(rt_cls);
+    patch_handle_t ctor = patchlib_type_get_method_by_param_count(rt_cls, ".ctor", 3);
+    int w = 17, h = 3, d = 0;
+    void *a3[3] = {&w, &h, &d};
+    if (!rt || !patchlib_is_valid(rt) || !ctor ||
+        !patchlib_method_invoke_args(ctor, rt, NULL, a3)) {
+        LOG_ERROR("marker：RenderTexture(17,3,0) 创建失败");
+        return false;
+    }
+
+    LOG_INFO("marker: step2 whiteTexture");
+    patch_handle_t getw =
+        patchlib_type_get_method_by_param_count(tex_cls, "get_whiteTexture", 0);
+    patch_handle_t src = NULL;
+    if (!getw || !patchlib_method_invoke_args(getw, NULL, &src, NULL) || !src ||
+        !patchlib_is_valid(src)) {
+        LOG_ERROR("marker：Texture2D.whiteTexture 获取失败");
+        return false;
+    }
+
+    LOG_INFO("marker: step3 GetMaterial");
+    patch_handle_t f_inst = patchlib_type_get_field(dev_cls, "Instance");
+    void **slot = f_inst ? (void **)patchlib_field_get_pointer(f_inst, NULL) : NULL;
+    patch_handle_t dev = slot ? *slot : NULL;
+    patch_handle_t getmat =
+        patchlib_type_get_method_by_param_count(dev_cls, "GetMaterial", 1);
+    patch_handle_t game_mat = NULL;
+    int zero = 0;
+    void *a1[1] = {&zero};
+    if (!dev || !getmat ||
+        !patchlib_method_invoke_args(getmat, dev, &game_mat, a1) ||
+        !game_mat || !patchlib_is_valid(game_mat)) {
+        LOG_ERROR("marker：GraphicsDevice.GetMaterial(0) 失败");
+        return false;
+    }
+
+    LOG_INFO("marker: step4 new Material");
+    /* 必须按参数类型找 Material(Material) 构造；按参数个数 1 会命中
+     * Material(Shader)，把 Material 当 Shader 传给 Unity 会直接崩。 */
+    const patch_handle_t ctor_arg[1] = {mat_cls};
+    patch_handle_t mctor = patchlib_type_get_method_by_param_types(
+            mat_cls, ".ctor", 1, ctor_arg);
+    if (!mctor || !patchlib_is_valid(mctor)) {
+        LOG_ERROR("marker：找不到 Material(Material) 构造");
+        return false;
+    }
+    patch_handle_t mat = patchlib_type_new_instance(mat_cls);
+    void *am[1] = {&game_mat};
+    if (!mat || !patchlib_is_valid(mat) ||
+        !patchlib_method_invoke_args(mctor, mat, NULL, am)) {
+        LOG_ERROR("marker：Material(GameMaterial) 创建失败");
+        return false;
+    }
+
+    LOG_INFO("marker: step5 Blit method");
+    patch_handle_t blit =
+        patchlib_type_get_method_by_param_count(gfx_cls, "Internal_BlitMaterial5", 5);
+    if (!blit || !patchlib_is_valid(blit)) {
+        LOG_ERROR("marker：Graphics.Internal_BlitMaterial5 不存在");
+        return false;
+    }
+
+    g_marker_rt = rt;
+    g_marker_src = src;
+    g_marker_mat = mat;
+    g_marker_blit = blit;
+    LOG_INFO("marker: step6 gchandle_new=%p", p_gchandle_new);
+    if (p_gchandle_new) {
+        g_marker_handles[0] = p_gchandle_new(rt, 0);
+        g_marker_handles[1] = p_gchandle_new(src, 0);
+        g_marker_handles[2] = p_gchandle_new(mat, 0);
+    }
+    g_marker_ready = true;
+    LOG_INFO("marker：17x3 blit 就绪");
+    return true;
+}
+
+static bool marker_issue(void) {
+    if (!marker_setup()) return false;
+    patch_handle_t src = g_marker_src, tgt = g_marker_rt, mat = g_marker_mat;
+    int pass = 0;
+    unsigned char set_rt = 1;
+    void *a5[5] = {&src, &tgt, &mat, &pass, &set_rt};
+    if (!patchlib_method_invoke_args(g_marker_blit, NULL, NULL, a5)) {
+        LOG_ERROR("marker：Internal_BlitMaterial5 调用失败");
+        return false;
+    }
+    return true;
+}
+
+static void on_world_post(patch_handle_t instance, void **args, void *result,
+                          const patch_method_signature_t *sig) {
+    (void)instance; (void)result; (void)sig;
+    if (!g_enabled || g_in_hook || !args || !args[0]) return;
+    void *cam = *(void **)args[0];
+    if (!cam) return;
+    void *wc = world_camera_obj();
+    if (!wc || cam != wc) return;
+    if (g_snap_head < 0) return;
+    g_marker_pending = 1;
+    if (!marker_issue()) {
+        g_marker_pending = 0;
+        g_world_only = false;              /* 回退 swap 路径 */
+    }
+}
+
+static bool install_world_hook(void) {
+    patch_handle_t runner_t = patchlib_type_get_type("", "XNAUnityRunner");
+    patch_handle_t ws_t = patchlib_type_get_type("", "XNAWorldCameraSettings");
+    patch_handle_t cam_t = patchlib_type_get_type("UnityEngine", "Camera");
+    if (!runner_t || !ws_t || !cam_t) {
+        LOG_ERROR("相机钩子：找不到 XNAUnityRunner/XNAWorldCameraSettings/Camera");
+        return false;
+    }
+    g_f_world_instance = patchlib_type_get_field(runner_t, "_instance");
+    g_f_world_settings = patchlib_type_get_field(runner_t, "WorldCameraSettings");
+    g_f_world_camera = patchlib_type_get_field(ws_t, "Camera");
+    patch_handle_t m = patchlib_type_get_method_by_param_count(cam_t, "FireOnPostRender", 1);
+    if (!g_f_world_instance || !g_f_world_settings || !g_f_world_camera || !m ||
+        !patchlib_is_valid(m)) {
+        LOG_ERROR("相机钩子：字段或 FireOnPostRender 缺失");
+        return false;
+    }
+    g_hook_world = patchlib_install_prepost_hook(m, NULL, on_world_post);
+    if (g_hook_world == PATCH_HOOK_INVALID_ID) {
+        LOG_ERROR("相机钩子安装失败");
+        return false;
+    }
+    LOG_INFO("已挂 Camera.FireOnPostRender hook=%d（世界相机后处理）", (int)g_hook_world);
+    return true;
+}
+
+/* ============================================================================
+ * GL 绘制目标跟踪（完整移植 Aether render_hook 的 LAST_DRAW 方案）
+ *
+ * glBindFramebuffer 记录当前 FBO；glDrawArrays / glDrawElements 记录
+ * “最近一次真实绘制”的 FBO + 视口。marker 的 glViewport(17,3) 到来时，
+ * 在这最后一次真实绘制的目标上执行后处理。
+ *
+ * 这里用一次性 trampoline（复制 20 字节 prologue + 跳回原函数），
+ * 而不是每次调用都 mprotect/还原，避免每帧几千次绘制调用的开销。
+ * 这些 GL 入口都是 5 条指令的 TLS 分发 stub，前 20 字节不含需要重定位的
+ * PC 相对地址（mrs/ldr/cbz/ldr/br），可以直接搬走。
+ * ========================================================================== */
+typedef void (*PFN_viewport)(int, int, int, int);
+typedef void (*PFN_bindfb)(GLenum, GLuint);
+typedef void (*PFN_draw_arrays)(GLenum, GLint, GLsizei);
+typedef void (*PFN_draw_elements)(GLenum, GLsizei, GLenum, const void *);
+typedef void (*PFN_blitfb)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint,
+                           GLbitfield, GLenum);
+typedef void (*PFN_clear)(GLbitfield);
+
+typedef struct {
+    void *fn;
+    void *tramp;
+    const char *name;
+} inline_hook_t;
+
+static inline_hook_t g_ih_viewport, g_ih_bindfb, g_ih_draw_arrays, g_ih_draw_elems, g_ih_blitfb,
+    g_ih_clear;
+static volatile int g_track_enabled = 1;
+static GLint g_cur_fbo;
+static GLint g_cur_vp[4];
+static GLint g_last_fbo;
+static GLint g_last_vp[4];
+static volatile int g_last_valid;
+
+static void write_abs_jump(void *dst, void *target) {
+    uint32_t *p = (uint32_t *)dst;
+    p[0] = 0x58000050u;  /* ldr x16, #8 */
+    p[1] = 0xD61F0200u;  /* br x16 */
+    *(uint64_t *)((unsigned char *)dst + 8) = (uint64_t)(uintptr_t)target;
+}
+
+static bool install_inline_hook(inline_hook_t *h, const char *sym, void *hook) {
+    void *gles = dlopen("libGLESv2.so", RTLD_NOW);
+    if (!gles) { LOG_ERROR("dlopen(libGLESv2.so) 失败"); return false; }
+    void *fn = dlsym(gles, sym);
+    if (!fn) { LOG_ERROR("找不到 %s", sym); return false; }
+
+    unsigned char first[20];
+    memcpy(first, fn, sizeof(first));
+    void *tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tramp == MAP_FAILED) { LOG_ERROR("%s trampoline mmap 失败", sym); return false; }
+    memcpy(tramp, first, sizeof(first));
+    write_abs_jump((unsigned char *)tramp + 20, (unsigned char *)fn + 20);
+
+    if (make_rwx(fn, 16) != 0) { LOG_ERROR("%s mprotect 失败", sym); return false; }
+    write_abs_jump(fn, hook);
+    __builtin___clear_cache((char *)fn, (char *)fn + 16);
+
+    h->fn = fn;
+    h->tramp = tramp;
+    h->name = sym;
+    LOG_INFO("已挂 %s=%p", sym, fn);
+    return true;
+}
+
+static volatile int g_effect_applied;
+static volatile int g_drew_since_swap;
+static volatile int g_ui_pending;
+static int g_draw_count[16];
+static GLint g_full_fbo = -1;
+static GLint g_full_vp[4];
+static volatile int g_full_valid;
+static GLint g_world_fbo = -1;
+static GLint g_world_vp[4];
+static volatile int g_world_valid;
+static int g_frame_no;
+static bool g_trace_frame;
+static int g_trace_events;
+
+#define TRACE(...) \
+    do { if (g_trace_frame && g_trace_events < 200) { ++g_trace_events; LOG_INFO(__VA_ARGS__); } } while (0)
+
+static void run_world_effect_on(GLint fbo, const GLint *vp) {
+    if (!vp || vp[2] <= 0 || vp[3] <= 0) return;
+    int i = g_snap_head;
+    if (i < 0) return;
+    static int mlog = 0;
+    if (mlog++ % 120 == 0)
+        LOG_INFO("world effect: fbo=%d vp=(%d,%d,%d,%d) head=%d",
+                 fbo, vp[0], vp[1], vp[2], vp[3], i);
+    g_track_enabled = 0;
+    GLint saved = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &saved);
+    const int px = vp[2] / 2;
+    const int pys[3] = { 900, 700, 400 };
+    unsigned char b1[3][4] = {{0}}, b2[3][4] = {{0}};
+    if (p_bind_fb) p_bind_fb(GL_FRAMEBUFFER, (GLuint)fbo);
+    for (int k = 0; k < 3; ++k)
+        glReadPixels(px, pys[k], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, b1[k]);
+    gl_render_ex(&g_snap[i], fbo, vp);
+    if (p_bind_fb) p_bind_fb(GL_FRAMEBUFFER, (GLuint)fbo);
+    for (int k = 0; k < 3; ++k)
+        glReadPixels(px, pys[k], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, b2[k]);
+    if (p_bind_fb) p_bind_fb(GL_FRAMEBUFFER, (GLuint)saved);
+    static int dbg = 0;
+    if (dbg++ % 120 == 0)
+        LOG_INFO("sky probe y900 %d,%d,%d -> %d,%d,%d | y700 %d,%d,%d -> %d,%d,%d | y400 %d,%d,%d -> %d,%d,%d",
+                 b1[0][0], b1[0][1], b1[0][2], b2[0][0], b2[0][1], b2[0][2],
+                 b1[1][0], b1[1][1], b1[1][2], b2[1][0], b2[1][1], b2[1][2],
+                 b1[2][0], b1[2][1], b1[2][2], b2[2][0], b2[2][1], b2[2][2]);
+    g_track_enabled = 1;
+}
+
+static void hook_viewport(int x, int y, int w, int h) {
+    if (g_track_enabled) {
+        if (w == 17 && h == 3 && g_marker_pending) {
+            g_marker_pending = 0;
+            if (g_last_valid && !g_effect_applied)
+                run_world_effect_on(g_last_fbo, g_last_vp);
+            g_effect_applied = 1;
+        }
+        if (g_trace_frame && (g_cur_vp[2] != w || g_cur_vp[3] != h))
+            TRACE("trace viewport %d,%d %dx%d cur_fbo=%d", x, y, w, h,
+                  (int)g_cur_fbo);
+        g_cur_vp[0] = x; g_cur_vp[1] = y; g_cur_vp[2] = w; g_cur_vp[3] = h;
+    }
+    ((PFN_viewport)g_ih_viewport.tramp)(x, y, w, h);
+}
+
+static void hook_bindfb(GLenum target, GLuint fbo) {
+    if (g_track_enabled &&
+        (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER)) {
+        /* 世界相机通常先渲染到离屏 RT，再 bind(0) 合成到屏幕。
+         * 在绑定默认帧缓冲之前，对“上一个 FBO”执行光影：
+         * 此刻在渲染线程、GL 上下文有效，而且该 RT 即将被合成上屏。 */
+        if (g_trace_frame)
+            TRACE("trace bind fbo=%d vp=%d,%d,%d,%d", (int)fbo,
+                  g_cur_vp[0], g_cur_vp[1], g_cur_vp[2], g_cur_vp[3]);
+        g_cur_fbo = (GLint)fbo;
+    }
+    ((PFN_bindfb)g_ih_bindfb.tramp)(target, fbo);
+    if (g_trace_frame && g_trace_events < 120 && fbo != 0) {
+        GLint samples = 0;
+        glGetIntegerv(GL_SAMPLES, &samples);
+        TRACE("trace bind-after fbo=%d samples=%d vp=%d,%d", (int)fbo, (int)samples,
+              g_cur_vp[2], g_cur_vp[3]);
+    }
+}
+
+static void hook_draw_arrays(GLenum mode, GLint first, GLsizei count) {
+    bool inject = false;
+    GLint inj_fbo = 0;
+    if (g_track_enabled) {
+        if (g_cur_fbo >= 0 && g_cur_fbo < 16)
+            ++g_draw_count[g_cur_fbo];
+        if (g_ui_pending) {
+            g_ui_pending = 0;
+            if (!g_effect_applied && g_snap_head >= 0 &&
+                g_snap[g_snap_head].enabled && g_cur_vp[2] > 0) {
+                /* UI 分界时自动探测哪个 FBO 还保有世界内容：读天空位置像素，
+                 * 选最亮的那个（空/已消费的缓冲通常是全黑）。 */
+                GLint saved = 0;
+                glGetIntegerv(GL_FRAMEBUFFER_BINDING, &saved);
+                int best = -1, best_sum = 0;
+                const int py = g_cur_vp[3] > 200 ? g_cur_vp[3] - 180 : g_cur_vp[3] / 2;
+                for (int i = 0; i < 16; ++i) {
+                    if (!p_bind_fb) break;
+                    p_bind_fb(GL_FRAMEBUFFER, (GLuint)i);
+                    unsigned char px4[4] = {0,0,0,0};
+                    glReadPixels(g_cur_vp[2] / 2, py, 1, 1, GL_RGBA,
+                                 GL_UNSIGNED_BYTE, px4);
+                    int sum = px4[0] + px4[1] + px4[2];
+                    if (sum > best_sum) { best_sum = sum; best = i; }
+                }
+                if (p_bind_fb) p_bind_fb(GL_FRAMEBUFFER, (GLuint)saved);
+                static int plog = 0;
+                if (plog++ % 120 == 0)
+                    LOG_INFO("ui pending fired: best=%d sum=%d vp=%d,%d",
+                             best, best_sum, g_cur_vp[2], g_cur_vp[3]);
+                if (best >= 0 && best_sum > 20) {
+                    g_effect_applied = 1;
+                    run_world_effect_on(best, g_cur_vp);
+                }
+            }
+        }
+        if (g_trace_frame && g_trace_events < 120)
+            TRACE("trace drawA fbo=%d vp=%d,%d,%d,%d", (int)g_cur_fbo,
+                  g_cur_vp[0], g_cur_vp[1], g_cur_vp[2], g_cur_vp[3]);
+        if (g_cur_fbo != 0 && g_cur_vp[2] >= 1000 && g_cur_vp[3] >= 700) {
+            g_full_fbo = g_cur_fbo;
+            memcpy(g_full_vp, g_cur_vp, sizeof(g_full_vp));
+            g_full_valid = 1;
+        }
+        /* 世界相机使用带安全区的较小视口，记录它的最后绘制目标 */
+        if (g_cur_fbo != 0 && g_cur_vp[2] > 600 && g_cur_vp[2] < 2300 &&
+            g_cur_vp[3] > 400 && g_cur_vp[3] < 1060) {
+            g_world_fbo = g_cur_fbo;
+            memcpy(g_world_vp, g_cur_vp, sizeof(g_world_vp));
+            g_world_valid = 1;
+        }
+        /* 世界相机使用带安全区的较小视口，记录它的最后绘制目标 */
+        if (g_cur_fbo != 0 && g_cur_vp[2] > 600 && g_cur_vp[2] < 2300 &&
+            g_cur_vp[3] > 400 && g_cur_vp[3] < 1060) {
+            g_world_fbo = g_cur_fbo;
+            memcpy(g_world_vp, g_cur_vp, sizeof(g_world_vp));
+            g_world_valid = 1;
+        }
+        /* 即将全屏合成到 0：先对上一次全屏绘制的离屏目标做光影，
+         * 再让合成把处理后的世界层叠到屏幕（UI 不受影响）。 */
+        g_drew_since_swap = 1;
+        g_last_fbo = g_cur_fbo;
+        memcpy(g_last_vp, g_cur_vp, sizeof(g_last_vp));
+        g_last_valid = 1;
+    }
+    if (inject)
+        run_world_effect_on(inj_fbo, g_world_vp);
+    ((PFN_draw_arrays)g_ih_draw_arrays.tramp)(mode, first, count);
+}
+
+static void hook_draw_elements(GLenum mode, GLsizei count, GLenum type,
+                               const void *indices) {
+    bool inject = false;
+    GLint inj_fbo = 0;
+    if (g_track_enabled) {
+        if (g_cur_fbo >= 0 && g_cur_fbo < 16)
+            ++g_draw_count[g_cur_fbo];
+        if (g_ui_pending) {
+            g_ui_pending = 0;
+            if (!g_effect_applied && g_snap_head >= 0 &&
+                g_snap[g_snap_head].enabled && g_cur_vp[2] > 0) {
+                /* UI 分界时自动探测哪个 FBO 还保有世界内容：读天空位置像素，
+                 * 选最亮的那个（空/已消费的缓冲通常是全黑）。 */
+                GLint saved = 0;
+                glGetIntegerv(GL_FRAMEBUFFER_BINDING, &saved);
+                int best = -1, best_sum = 0;
+                const int py = g_cur_vp[3] > 200 ? g_cur_vp[3] - 180 : g_cur_vp[3] / 2;
+                for (int i = 1; i < 8; ++i) {
+                    if (!p_bind_fb) break;
+                    p_bind_fb(GL_FRAMEBUFFER, (GLuint)i);
+                    unsigned char px4[4] = {0,0,0,0};
+                    glReadPixels(g_cur_vp[2] / 2, py, 1, 1, GL_RGBA,
+                                 GL_UNSIGNED_BYTE, px4);
+                    int sum = px4[0] + px4[1] + px4[2];
+                    if (sum > best_sum) { best_sum = sum; best = i; }
+                }
+                if (p_bind_fb) p_bind_fb(GL_FRAMEBUFFER, (GLuint)saved);
+                if (best > 0 && best_sum > 20) {
+                    g_effect_applied = 1;
+                    run_world_effect_on(best, g_cur_vp);
+                }
+            }
+        }
+        if (g_trace_frame && g_trace_events < 120)
+            TRACE("trace drawE fbo=%d vp=%d,%d,%d,%d n=%d", (int)g_cur_fbo,
+                  g_cur_vp[0], g_cur_vp[1], g_cur_vp[2], g_cur_vp[3], (int)count);
+        if (g_cur_fbo != 0 && g_cur_vp[2] >= 1000 && g_cur_vp[3] >= 700) {
+            g_full_fbo = g_cur_fbo;
+            memcpy(g_full_vp, g_cur_vp, sizeof(g_full_vp));
+            g_full_valid = 1;
+        }
+        if (g_cur_fbo == 0 && g_world_valid && g_world_fbo != 0 &&
+            g_drew_since_swap && !g_effect_applied && g_snap_head >= 0) {
+            inject = true;
+            inj_fbo = g_world_fbo;
+            g_effect_applied = 1;
+        }
+        g_drew_since_swap = 1;
+        g_last_fbo = g_cur_fbo;
+        memcpy(g_last_vp, g_cur_vp, sizeof(g_last_vp));
+        g_last_valid = 1;
+    }
+    if (inject)
+        run_world_effect_on(inj_fbo, g_world_vp);
+    ((PFN_draw_elements)g_ih_draw_elems.tramp)(mode, count, type, indices);
+}
+
+static void hook_clear(GLbitfield mask) {
+    GLint fbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
+    if (g_trace_frame && g_trace_events < 120)
+        TRACE("trace clear fbo=%d mask=%d vp=%d,%d,%d,%d", (int)fbo, (int)mask,
+              g_cur_vp[0], g_cur_vp[1], g_cur_vp[2], g_cur_vp[3]);
+    ((PFN_clear)g_ih_clear.tramp)(mask);
+}
+
+static void hook_blitfb(GLint sx0, GLint sy0, GLint sx1, GLint sy1,
+                        GLint dx0, GLint dy0, GLint dx1, GLint dy1,
+                        GLbitfield mask, GLenum filter) {
+    GLint read_fbo = 0, draw_fbo = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+    if (g_trace_frame && g_trace_events < 120)
+        TRACE("trace blit %d->%d %dx%d", (int)read_fbo, (int)draw_fbo,
+              (int)(sx1 - sx0), (int)(sy1 - sy0));
+    ((PFN_blitfb)g_ih_blitfb.tramp)(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1,
+                                    mask, filter);
+    if (g_track_enabled && g_drew_since_swap && !g_effect_applied &&
+        g_snap_head >= 0 && draw_fbo != 0 && draw_fbo != read_fbo) {
+        g_effect_applied = 1;
+        run_world_effect_on(draw_fbo, g_full_vp);
+    }
+}
+
+static patch_hook_id_t g_hook_ui_begin = PATCH_HOOK_INVALID_ID;
+static patch_hook_id_t g_ui_hooks[160];
+static int g_ui_hook_count;
+
+static bool on_setup_rendering_ui_prefix(patch_handle_t instance, void **args,
+                                         const patch_method_signature_t *sig,
+                                         void *result) {
+    (void)instance; (void)sig; (void)result; (void)args;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        bool gm = main_bool("gameMenu", true);
+        bool sp = main_bool("showSplash", true);
+        LOG_INFO("DrawInterface hook fired: gameMenu=%d showSplash=%d",
+                 gm ? 1 : 0, sp ? 1 : 0);
+    }
+    return false;  /* UI 注入暂不使用 */
+}
+
+static bool install_ui_begin_hook(void) {
+    patch_handle_t main_cls = patchlib_type_get_type("Terraria", "Main");
+    if (!main_cls) { LOG_ERROR("找不到 Terraria.Main"); return false; }
+
+    tefstd_vector_t methods;
+    tefstd_vector_init(&methods, sizeof(patch_handle_t));
+    if (!patchlib_type_get_methods(main_cls, false, &methods)) {
+        LOG_ERROR("枚举 Main 方法失败");
+        tefstd_vector_destroy(&methods);
+        return false;
+    }
+    for (size_t i = 0; i < tefstd_vector_size(&methods); ++i) {
+        patch_handle_t m = *(patch_handle_t *)tefstd_vector_at(&methods, i);
+        if (!patchlib_is_valid(m)) continue;
+        const char *name = patchlib_method_get_name(m);
+        if (!name || strncmp(name, "DrawInterface", 13) != 0) continue;
+        if (patchlib_method_get_param_count(m) != 0) continue;
+        if (g_ui_hook_count >= (int)(sizeof(g_ui_hooks) / sizeof(g_ui_hooks[0])))
+            break;
+        patch_hook_id_t id = patchlib_install_prepost_hook(
+            m, on_setup_rendering_ui_prefix, NULL);
+        if (id != PATCH_HOOK_INVALID_ID)
+            g_ui_hooks[g_ui_hook_count++] = id;
+    }
+    tefstd_vector_destroy(&methods);
+    patchlib_free(main_cls);
+
+    if (g_ui_hook_count == 0) {
+        LOG_ERROR("没有可用的 DrawInterface_* 钩子");
+        return false;
+    }
+    g_hook_ui_begin = g_ui_hooks[0];
+    LOG_INFO("已挂 %d 个 DrawInterface_* 钩子（UI 起点注入）", g_ui_hook_count);
+    return true;
+}
+
+static bool install_gl_tracking_hooks(void) {
+    bool ok = true;
+    ok &= install_inline_hook(&g_ih_viewport, "glViewport", (void *)hook_viewport);
+    ok &= install_inline_hook(&g_ih_bindfb, "glBindFramebuffer", (void *)hook_bindfb);
+    ok &= install_inline_hook(&g_ih_draw_arrays, "glDrawArrays", (void *)hook_draw_arrays);
+    ok &= install_inline_hook(&g_ih_draw_elems, "glDrawElements", (void *)hook_draw_elements);
+    ok &= install_inline_hook(&g_ih_blitfb, "glBlitFramebuffer", (void *)hook_blitfb);
+    ok &= install_inline_hook(&g_ih_clear, "glClear", (void *)hook_clear);
+    return ok;
+}
+
 typedef EGLBoolean (*PFN_swap)(EGLDisplay, EGLSurface);
 static PFN_swap g_real_swap;
 static unsigned char g_saved16[16], g_patch16[16];
-static volatile int g_in_hook;
 static bool g_hook_installed;
 
 #define PAGE_SZ 4096
@@ -1126,7 +1762,16 @@ static void patch_bytes(void *dst, const void *src) {
 }
 
 static EGLBoolean hook_swap(EGLDisplay dpy, EGLSurface surf) {
-    if (!g_in_hook) {
+    g_effect_applied = 0;
+    g_drew_since_swap = 0;
+    g_ui_pending = 0;
+    g_full_valid = 0;
+    g_world_valid = 0;
+    memset(g_draw_count, 0, sizeof(g_draw_count));
+    ++g_frame_no;
+    g_trace_frame = (g_frame_no % 300) == 0;
+    g_trace_events = 0;
+    if (!g_in_hook && !g_world_only) {
         g_in_hook = 1;
         int i = g_snap_head;
         if (i >= 0) gl_render(&g_snap[i]);
@@ -1194,16 +1839,25 @@ static void on_draw(patch_handle_t instance, void **args, void *result,
 
     compute_light(s);
 
-    /* 地下：不画光照（按深度判，树/屋檐在地表以上不会被误判） */
+    /* 随深度渐隐：从地表下 2 格开始，到岩石层之间，光晕强度和光圈半径
+     * 一起线性收缩，避免地下突然出现一个大光圈的割裂感。 */
     {
         double worldSurface = main_double("worldSurface", -1.0);
+        double rockLayer = main_double("rockLayer", -1.0);
         float pcx = 0, pcy = 0;
         if (worldSurface > 10.0 && player_center(&pcx, &pcy)) {
             float tiles = pcy / 16.0f;
-            if (tiles > (float)worldSurface + 6.0f) {
-                if ((g_frames % 600) == 1) LOG_INFO("已在地表以下较深位置，不画光照");
-                snap_commit(); return;
-            }
+            float start = (float)worldSurface + 2.0f;
+            float end = (rockLayer > start + 8.0) ? (float)rockLayer : start + 30.0f;
+            float t = (tiles - start) / (end - start);
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            float fade = 1.0f - t;
+            s->glowA *= fade;
+            s->radius_scale = 0.25f + 0.75f * fade;
+            if ((g_frames % 600) == 1 && fade < 0.995f)
+                LOG_INFO("地下渐隐：深度 %.0f 格，fade=%.2f 半径=%.2f",
+                         tiles - start, fade, s->radius_scale);
         }
     }
 
@@ -1226,7 +1880,7 @@ static void on_draw(patch_handle_t instance, void **args, void *result,
 
 static const kernel_mod_info_t g_info = {
     .pkg_id = "lzup.lightsandshadows",
-    .version_code = 20,
+    .version_code = 26,
     .api_version = 1,
     .version = MOD_VERSION,
 };
@@ -1235,6 +1889,10 @@ static void init_mod(kernel_mod_handle_t *handle) {
     if (handle && handle->private_dir)
         snprintf(g_private_dir, sizeof(g_private_dir), "%s", handle->private_dir);
 
+    {
+        void *il2 = dlopen("libil2cpp.so", RTLD_NOW);
+        if (il2) p_gchandle_new = (void *(*)(void *, int))dlsym(il2, "il2cpp_gchandle_new");
+    }
     g_main_type = patchlib_type_get_type("Terraria", "Main");
     if (!g_main_type) { LOG_ERROR("找不到 Terraria.Main"); return; }
 
@@ -1247,21 +1905,39 @@ static void init_mod(kernel_mod_handle_t *handle) {
     g_hook_draw = patchlib_install_prepost_hook(draw_method, NULL, on_draw);
     if (g_hook_draw == PATCH_HOOK_INVALID_ID) { LOG_ERROR("快照钩子安装失败"); return; }
 
+    const bool vp_hook_ok = install_gl_tracking_hooks();
+    const bool world_hook_ok = install_world_hook();
+    g_world_only = vp_hook_ok && world_hook_ok;
+    if (!g_world_only)
+        LOG_ERROR("世界相机/marker 钩子不可用，回退 eglSwapBuffers（HUD/GUI 也会被光影影响）");
+
     if (!install_swap_hook()) LOG_ERROR("eglSwapBuffers 钩子安装失败");
 
     read_config_json();
     read_settings_txt();
     LOG_INFO("配置：%s 档（采样=%d 阴影=1/%d 强度=%.2fx 光色=%s 光晕=%.2f 光柱=%.2f）%s",
              quality_name(g_quality), g_taps, g_shadow_div, g_cfg_shadow,
-             g_light_color ? "白光" : "黄光", g_cfg_glow, g_cfg_rays,
+             g_light_color == 2 ? "彩光" : (g_light_color == 1 ? "白光" : "黄光"),
+             g_cfg_glow, g_cfg_rays,
              g_enabled ? "" : " — 已关闭，不绘制");
-    LOG_INFO("初始化完成 v%s（快照 hook=%d swap=%d）", MOD_VERSION, (int)g_hook_draw,
-             g_hook_installed ? 1 : 0);
+    LOG_INFO("初始化完成 v%s（快照 hook=%d swap=%d world=%d）", MOD_VERSION, (int)g_hook_draw,
+             g_hook_installed ? 1 : 0, (int)g_hook_world);
 }
 
 static void cleanup_mod(kernel_mod_handle_t *handle) {
     (void)handle;
     uninstall_swap_hook();
+    for (int i = 0; i < g_ui_hook_count; ++i) {
+        if (g_ui_hooks[i] != PATCH_HOOK_INVALID_ID)
+            patchlib_uninstall_hook(g_ui_hooks[i]);
+    }
+    g_ui_hook_count = 0;
+    g_hook_ui_begin = PATCH_HOOK_INVALID_ID;
+    if (g_hook_world != PATCH_HOOK_INVALID_ID) {
+        patchlib_uninstall_hook(g_hook_world);
+        g_hook_world = PATCH_HOOK_INVALID_ID;
+    }
+
     if (g_hook_draw != PATCH_HOOK_INVALID_ID) {
         patchlib_uninstall_hook(g_hook_draw);
         g_hook_draw = PATCH_HOOK_INVALID_ID;

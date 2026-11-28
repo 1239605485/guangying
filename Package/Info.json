@@ -3,8 +3,8 @@
   "name": "光影 Lights And Shadows",
   "author": "lzup333/liuxin",
   "description": "感谢yiyang233大佬提供思路\nPC（Windows/Linux）端为无渲染空壳，仅用于多人游戏版本校验，不会产生光影效果。",
-  "version": "2.6.5-light",
-  "versionCode": 20,
+  "version": "2.7.0-light",
+  "versionCode": 26,
   "detailedInformationURL": "",
   "updateURL": "",
   "dependence": [],
@@ -87,6 +87,28 @@
         {
           "value": "white",
           "label": "白光"
+        },
+        {
+          "value": "rainbow",
+          "label": "彩光（性能开销更高）"
+        }
+      ],
+      "section": "常规"
+    },
+    {
+      "key": "shadow_mode",
+      "title": "阴影表现",
+      "description": "减光压暗：保留原来的阴影观感；提亮：阴影区更亮、整体更通透",
+      "type": "CHOICE",
+      "defaultValue": "darken",
+      "options": [
+        {
+          "value": "darken",
+          "label": "减光压暗"
+        },
+        {
+          "value": "brighten",
+          "label": "提亮"
         }
       ],
       "section": "常规"
