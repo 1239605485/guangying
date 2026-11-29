@@ -66,7 +66,7 @@ void (*mod_logger_write)(mod_log_level_t level, const char* tag, const char* fmt
 #define LOG_INFO(...)  do { if (mod_logger_write) mod_logger_write(MOD_LOG_LEVEL_INFO,  "LightsAndShadows", __VA_ARGS__); } while (0)
 #define LOG_ERROR(...) do { if (mod_logger_write) mod_logger_write(MOD_LOG_LEVEL_ERROR, "LightsAndShadows", __VA_ARGS__); } while (0)
 
-#define MOD_VERSION "2.7.3-light"
+#define MOD_VERSION "2.7.6-light"
 
 #ifndef GL_READ_FRAMEBUFFER_BINDING
 #define GL_READ_FRAMEBUFFER_BINDING 0x8CAA
@@ -541,17 +541,18 @@ static int g_gl_state;
 static int g_mode;
 static int g_use_blit;
 static GLuint g_vbo;
-static GLuint g_prog_tint, g_prog_glow, g_prog_shadow, g_prog_composite;
-static GLuint g_scene_tex, g_shadow_tex, g_light_tex;
-static GLuint g_fbo_scene, g_fbo_shadow, g_fbo_light;
-static int g_scene_w, g_scene_h, g_shadow_w, g_shadow_h, g_light_w, g_light_h;
+static GLuint g_prog_tint, g_prog_glow, g_prog_shadow, g_prog_composite, g_prog_color;
+static GLuint g_scene_tex, g_shadow_tex, g_light_tex, g_color_tex;
+static GLuint g_fbo_scene, g_fbo_shadow, g_fbo_light, g_fbo_color;
+static int g_scene_w, g_scene_h, g_shadow_w, g_shadow_h, g_light_w, g_light_h,
+           g_color_w, g_color_h;
 
 /* 光柱采样数是着色器里的循环上界，必须编译期常量；
  * 所以每档采样数各编译一份，只在用到的档位编一次（一局只编一份）。 */
 typedef struct {
     GLuint prog;
     GLint  apos, center, size, shadow, res, sun, color, beam, rays, shadow_k,
-           shadow_strength, zoom, rainbow, brighten, radius_scale;
+           shadow_strength, zoom, rainbow, brighten, radius_scale, tint;
     int    taps;
     int    state;                 /* 0=未编译 1=可用 -1=失败 */
 } post_variant_t;
@@ -561,6 +562,7 @@ static GLint a_glow, u_glow_center, u_glow_size, u_glow_res, u_glow_sun,
              u_glow_color, u_glow_strength;
 static GLint a_shadow, u_shadow_scene, u_shadow_res, u_shadow_m,
              u_shadow_center, u_shadow_size;
+static GLint a_color, u_color_scene, u_color_res, u_color_center, u_color_size;
 static GLint a_composite, u_composite_scene, u_composite_light, u_composite_grade,
              u_composite_center, u_composite_size;
 
@@ -648,6 +650,47 @@ static const char *FS_SHADOW =
     "uniform float uM;\n"
     "void main(){\n"
     "  vec2 uv = gl_FragCoord.xy / uRes;\n"
+    "  vec2 t = 2.5 / uRes;\n"
+    "  vec3 c = vec3(0.0);\n"
+    "  c += texture2D(uScene, uv + vec2(-t.x, -t.y)).rgb;\n"
+    "  c += texture2D(uScene, uv + vec2( 0.0, -t.y)).rgb;\n"
+    "  c += texture2D(uScene, uv + vec2( t.x, -t.y)).rgb;\n"
+    "  c += texture2D(uScene, uv + vec2(-t.x,  0.0)).rgb;\n"
+    "  c += texture2D(uScene, uv).rgb;\n"
+    "  c += texture2D(uScene, uv + vec2( t.x,  0.0)).rgb;\n"
+    "  c += texture2D(uScene, uv + vec2(-t.x,  t.y)).rgb;\n"
+    "  c += texture2D(uScene, uv + vec2( 0.0,  t.y)).rgb;\n"
+    "  c += texture2D(uScene, uv + vec2( t.x,  t.y)).rgb;\n"
+    "  c /= 9.0;\n"
+    "  vec2 t2 = 5.0 / uRes;\n"
+    "  vec3 c2 = vec3(0.0);\n"
+    "  c2 += texture2D(uScene, uv + vec2(-t2.x, -t2.y)).rgb;\n"
+    "  c2 += texture2D(uScene, uv + vec2( 0.0, -t2.y)).rgb;\n"
+    "  c2 += texture2D(uScene, uv + vec2( t2.x, -t2.y)).rgb;\n"
+    "  c2 += texture2D(uScene, uv + vec2(-t2.x,  0.0)).rgb;\n"
+    "  c2 += texture2D(uScene, uv + vec2( t2.x,  0.0)).rgb;\n"
+    "  c2 += texture2D(uScene, uv + vec2(-t2.x,  t2.y)).rgb;\n"
+    "  c2 += texture2D(uScene, uv + vec2( 0.0,  t2.y)).rgb;\n"
+    "  c2 += texture2D(uScene, uv + vec2( t2.x,  t2.y)).rgb;\n"
+    "  c2 /= 8.0;\n"
+    "  c = c * 0.65 + c2 * 0.35;\n"
+    "  float lum = dot(c, vec3(0.299, 0.587, 0.114));\n"
+    "  float blueDom = c.b - max(c.r, c.g);\n"
+    "  float sky = smoothstep(uM * 0.90, uM * 1.30, c.b)\n"
+    "            * smoothstep(0.02, 0.10, blueDom);\n"
+    "  float s = pow(max(1.0 - c.b, 0.0), 0.75);\n"
+    "  s = max(s, (1.0 - lum) * 0.85);\n"
+    "  s *= 1.0 - sky;\n"
+    "  gl_FragColor = vec4(s, s, s, 1.0);\n"
+    "}\n";
+
+/* —— 彩色场景：降采样 + 3x3 模糊，供光柱取“透射色” —— */
+static const char *FS_COLOR =
+    "precision mediump float;\n"
+    "uniform sampler2D uScene;\n"
+    "uniform vec2 uRes;\n"
+    "void main(){\n"
+    "  vec2 uv = gl_FragCoord.xy / uRes;\n"
     "  vec2 t = 1.5 / uRes;\n"
     "  vec3 c = vec3(0.0);\n"
     "  c += texture2D(uScene, uv + vec2(-t.x, -t.y)).rgb;\n"
@@ -661,19 +704,15 @@ static const char *FS_SHADOW =
     "  c += texture2D(uScene, uv + vec2( t.x,  t.y)).rgb;\n"
     "  c /= 9.0;\n"
     "  float lum = dot(c, vec3(0.299, 0.587, 0.114));\n"
-    "  float blueDom = c.b - max(c.r, c.g);\n"
-    "  float sky = smoothstep(uM * 0.90, uM * 1.30, c.b)\n"
-    "            * smoothstep(0.02, 0.10, blueDom);\n"
-    "  float s = pow(max(1.0 - c.b, 0.0), 0.75);\n"
-    "  s = max(s, (1.0 - lum) * 0.85);\n"
-    "  s *= 1.0 - sky;\n"
-    "  gl_FragColor = vec4(s, s, s, 1.0);\n"
+    "  c = mix(vec3(lum), c, 1.35);\n"
+    "  gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);\n"
     "}\n";
 
 /* —— 光照/光柱：在半分辨率下累加阴影，输出纯光色（不读场景） —— */
 static const char *FS_LIGHT =
     "precision mediump float;\n"
     "uniform sampler2D uShadow;\n"
+    "uniform sampler2D uTint;\n"
     "uniform vec2 uRes;\n"
     "uniform vec2 uSun;\n"
     "uniform vec3 uColor;\n"
@@ -692,22 +731,31 @@ static const char *FS_LIGHT =
     "  float fade = max(0.0, 1.0 - r / max(0.05, 1.15 * uRadiusScale));\n"
     "  float fall = fade * fade;\n"
     "  float shade = 0.0;\n"
+    "  vec3 tintAcc = vec3(0.0);\n"
+    "  float tintW = 0.0;\n"
+    /* 每像素随机抖动，打断低分辨率阴影的硬边和条带 */
+    "  float jr = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);\n"
+    "  vec2 jit = vec2(jr, fract(jr * 7.31)) * (uZoom * 0.6 / uRes);\n"
     "  for (int i = 0; i < RAY_TAPS; ++i) {\n"
     "    float k = 1.0 + float(i) * uZoom;\n"
     "    float w = 1.0 - float(i) / 30.0;\n"
-    "    for (int j = 0; j < 3; ++j) {\n"
-    "      float kj = k + (float(j) - 1.0) * uZoom / 3.0;\n"
-    "      vec2 p = uSun + (uv - uSun) / max(kj, 1.0);\n"
-    "      shade += texture2D(uShadow, clamp(p, 0.0, 1.0)).r * w / 3.0;\n"
+    "    for (int j = 0; j < 5; ++j) {\n"
+    "      float kj = k + (float(j) - 2.0) * uZoom / 2.5;\n"
+    "      vec2 p = uSun + (uv - uSun) / max(kj, 1.0) + jit;\n"
+    "      vec2 pc = clamp(p, 0.0, 1.0);\n"
+    "      float occ = texture2D(uShadow, pc).r;\n"
+    "      shade += occ * w / 5.0;\n"
+    "      tintAcc += texture2D(uTint, pc).rgb * occ * w / 5.0;\n"
+    "      tintW += occ * w / 5.0;\n"
     "    }\n"
     "  }\n"
     "  shade = clamp(shade * 0.09 * uShadowK * uRays * uShadowStrength, 0.0, 1.0);\n"
-    /* 彩色光：只在 uRainbow=1 时计算光谱色；黄/白光走 uniform 分支，不付这部分开销。 */
+    "  shade = shade * shade * (3.0 - 2.0 * shade);\n"
+    /* 彩光：取光线穿过物体时累积到的颜色（透射着色）；黄/白光不计算。 */
     "  vec3 col = uColor;\n"
     "  if (uRainbow > 0.5) {\n"
-    "    vec3 rainbow = 0.5 + 0.5 * cos(6.28318 * (vec3(0.0, 0.33, 0.67)\n"
-    "                 + uv.x * 0.65 + uv.y * 0.35));\n"
-    "    col = mix(uColor, rainbow, 0.55);\n"
+    "    vec3 trans = tintW > 0.0001 ? tintAcc / tintW : uColor;\n"
+    "    col = mix(uColor, trans, 0.9);\n"
     "  }\n"
     /* uBrighten=1：阴影提亮；否则保留原版“减光压暗”的观感。 */
     "  float lit = max(0.0, 1.0 - 0.96 * shade);\n"
@@ -729,7 +777,13 @@ static const char *FS_COMPOSITE =
     "void main(){\n"
     "  vec4 sc = texture2D(uScene, vUV);\n"
     "  vec3 scene = sc.rgb * uGrade;\n"
-    "  gl_FragColor = vec4(scene + texture2D(uLight, vUV).rgb, sc.a);\n"
+    "  vec2 o = vec2(0.0012, 0.0012);\n"
+    "  vec3 light = texture2D(uLight, vUV + o).rgb;\n"
+    "  light += texture2D(uLight, vUV - o).rgb;\n"
+    "  light += texture2D(uLight, vUV + vec2(o.x, -o.y)).rgb;\n"
+    "  light += texture2D(uLight, vUV + vec2(-o.x, o.y)).rgb;\n"
+    "  light *= 0.25;\n"
+    "  gl_FragColor = vec4(scene + light, sc.a);\n"
     "}\n";
 
 static GLuint compile_shader(GLenum type, const char *src, const char *tag) {
@@ -824,6 +878,7 @@ static int post_build(post_variant_t *v, int taps) {
     v->rainbow   = glGetUniformLocation(prog, "uRainbow");
     v->brighten  = glGetUniformLocation(prog, "uBrighten");
     v->radius_scale = glGetUniformLocation(prog, "uRadiusScale");
+    v->tint      = glGetUniformLocation(prog, "uTint");
     v->center    = glGetUniformLocation(prog, "uCenter");
     v->size      = glGetUniformLocation(prog, "uSize");
     if (v->apos < 0) {
@@ -850,7 +905,8 @@ static bool gl_build(void) {
     g_prog_tint   = build_program(FS_TINT,   "色罩");
     g_prog_glow   = build_program(FS_GLOW,   "光晕");
     g_prog_composite = build_program(FS_COMPOSITE, "合成");
-    if (!g_prog_shadow || !g_prog_tint || !g_prog_glow || !g_prog_composite) {
+    g_prog_color = build_program(FS_COLOR, "彩色");
+    if (!g_prog_shadow || !g_prog_tint || !g_prog_glow || !g_prog_composite || !g_prog_color) {
         LOG_ERROR("GL 程序构建失败");
         g_gl_state = -1;
         return false;
@@ -862,6 +918,12 @@ static bool gl_build(void) {
     u_shadow_m     = glGetUniformLocation(g_prog_shadow, "uM");
     u_shadow_center = glGetUniformLocation(g_prog_shadow, "uCenter");
     u_shadow_size   = glGetUniformLocation(g_prog_shadow, "uSize");
+
+    a_color = glGetAttribLocation(g_prog_color, "aPos");
+    u_color_scene = glGetUniformLocation(g_prog_color, "uScene");
+    u_color_res = glGetUniformLocation(g_prog_color, "uRes");
+    u_color_center = glGetUniformLocation(g_prog_color, "uCenter");
+    u_color_size = glGetUniformLocation(g_prog_color, "uSize");
 
     a_composite = glGetAttribLocation(g_prog_composite, "aPos");
     u_composite_scene = glGetUniformLocation(g_prog_composite, "uScene");
@@ -886,7 +948,7 @@ static bool gl_build(void) {
     u_glow_color = glGetUniformLocation(g_prog_glow, "uColor");
     u_glow_strength = glGetUniformLocation(g_prog_glow, "uStrength");
 
-    if (a_shadow < 0 || a_tint < 0 || a_glow < 0 || a_composite < 0) {
+    if (a_shadow < 0 || a_tint < 0 || a_glow < 0 || a_composite < 0 || a_color < 0) {
         LOG_ERROR("aPos 无效");
         g_gl_state = -1;
         return false;
@@ -897,12 +959,13 @@ static bool gl_build(void) {
     glBufferData(GL_ARRAY_BUFFER, sizeof(QUAD), QUAD, GL_STATIC_DRAW);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
-    GLuint tex[3] = { 0, 0, 0 };
-    glGenTextures(3, tex);
+    GLuint tex[4] = { 0, 0, 0, 0 };
+    glGenTextures(4, tex);
     g_scene_tex = tex[0];
     g_shadow_tex = tex[1];
     g_light_tex = tex[2];
-    for (int i = 0; i < 3; ++i) {
+    g_color_tex = tex[3];
+    for (int i = 0; i < 4; ++i) {
         glBindTexture(GL_TEXTURE_2D, tex[i]);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -920,17 +983,19 @@ static bool gl_build(void) {
     g_fbo_scene = 0;
     g_fbo_shadow = 0;
     g_fbo_light = 0;
+    g_fbo_color = 0;
     if (p_gen_fb && p_bind_fb && p_fb_tex) {
-        GLuint fb[3] = { 0, 0, 0 };
-        p_gen_fb(3, fb);
+        GLuint fb[4] = { 0, 0, 0, 0 };
+        p_gen_fb(4, fb);
         g_fbo_scene = fb[0];
         g_fbo_shadow = fb[1];
         g_fbo_light = fb[2];
+        g_fbo_color = fb[3];
     }
 
     g_gl_state = 1;
-    LOG_INFO("GL 就绪 v%s（blit=%d fbo=%u/%u/%u）", MOD_VERSION,
-             p_blit ? 1 : 0, g_fbo_scene, g_fbo_shadow, g_fbo_light);
+    LOG_INFO("GL 就绪 v%s（blit=%d fbo=%u/%u/%u/%u）", MOD_VERSION,
+             p_blit ? 1 : 0, g_fbo_scene, g_fbo_shadow, g_fbo_light, g_fbo_color);
     return true;
 }
 
@@ -1086,6 +1151,30 @@ static void gl_render_ex(const light_snap_t *s, int target_fbo, const int *vp_ov
             }
         }
 
+        /* —— 彩色场景：只在彩光模式生成，供光柱做透射着色 —— */
+        if (g_light_color == 2 && g_prog_color && g_fbo_color && p_bind_fb) {
+            glBindTexture(GL_TEXTURE_2D, g_color_tex);
+            if (g_color_w != sw || g_color_h != sh) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sw, sh, 0, GL_RGBA,
+                             GL_UNSIGNED_BYTE, NULL);
+                g_color_w = sw;
+                g_color_h = sh;
+                p_bind_fb(GL_FRAMEBUFFER, g_fbo_color);
+                p_fb_tex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                         g_color_tex, 0);
+            }
+            p_bind_fb(GL_FRAMEBUFFER, g_fbo_color);
+            glViewport(0, 0, sw, sh);
+            glDisable(GL_BLEND);
+            bind_quad(g_prog_color, a_color, u_color_center, u_color_size, 1.f, 1.f);
+            glUniform2f(u_color_res, (float)sw, (float)sh);
+            glUniform1i(u_color_scene, 0);
+            glBindTexture(GL_TEXTURE_2D, g_scene_tex);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            p_bind_fb(GL_FRAMEBUFFER, out_fbo);
+            glViewport(0, 0, W, H);
+        }
+
         if (s->glowA > 0.004f) {
             /* —— 光照/光柱：低分辨率累加，省掉全屏 RAY_TAPS 次采样 —— */
             glBindTexture(GL_TEXTURE_2D, g_light_tex);
@@ -1106,6 +1195,11 @@ static void gl_render_ex(const light_snap_t *s, int target_fbo, const int *vp_ov
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D, g_shadow_tex);
                 glUniform1i(pp->shadow, 0);
+                glUniform1i(pp->tint, 2);
+                glActiveTexture(GL_TEXTURE2);
+                glBindTexture(GL_TEXTURE_2D,
+                              g_light_color == 2 ? g_color_tex : 0);
+                glActiveTexture(GL_TEXTURE0);
                 glUniform2f(pp->res, (float)sw, (float)sh);
                 glUniform2f(pp->sun, s->sunU, s->sunV);
                 glUniform3f(pp->color, s->warmR, s->warmG, s->warmB);
@@ -1119,6 +1213,9 @@ static void gl_render_ex(const light_snap_t *s, int target_fbo, const int *vp_ov
                 glUniform1f(pp->brighten, g_shadow_bright ? 1.0f : 0.0f);
                 glUniform1f(pp->radius_scale, s->radius_scale > 0.05f ? s->radius_scale : 0.05f);
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                glActiveTexture(GL_TEXTURE2);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glActiveTexture(GL_TEXTURE0);
                 p_bind_fb(GL_FRAMEBUFFER, out_fbo);
                 glViewport(0, 0, W, H);
 
@@ -1681,7 +1778,7 @@ static void on_draw(patch_handle_t instance, void **args, void *result,
 
 static const kernel_mod_info_t g_info = {
     .pkg_id = "lzup.lightsandshadows",
-    .version_code = 29,
+    .version_code = 32,
     .api_version = 1,
     .version = MOD_VERSION,
 };
