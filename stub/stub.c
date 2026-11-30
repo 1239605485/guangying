@@ -50,9 +50,9 @@ STUB_EXPORT void (*STUB_CALL mod_logger_write)(mod_log_level_t level, const char
 /* 必须与 Android 版的 g_info 完全一致，否则多人版本校验不通过。 */
 static kernel_mod_info_t g_stub_info = {
     .pkg_id = "lzup.lightsandshadows",
-    .version_code = 20,
+    .version_code = 32,
     .api_version = 1,
-    .version = "2.6.5-light",
+    .version = "2.7.6-light",
 };
 
 static void stub_init_mod(kernel_mod_handle_t *handle) {
